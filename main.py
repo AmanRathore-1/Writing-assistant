@@ -1,119 +1,149 @@
-
 import sys
+import ctypes
 
-from PySide6.QtWidgets import (
-    QApplication,
-    QWidget,
-    QLabel,
-    QVBoxLayout,
-    QTextEdit,
-    QPushButton
-)
+from PySide6.QtCore import QThread, Signal, QTimer
+from PySide6.QtWidgets import QApplication
 
-from PySide6.QtCore import Qt
+from core.text_monitor import TextMonitor
+from core.text_replacer import replace_text
 from ai_engine import improve_text
+from ui.popup import SuggestionPopup
 
 
-class WriteMate(QWidget):
+class AIWorker(QThread):
+    result = Signal(str)
+
+    def __init__(self, text):
+        super().__init__()
+        self.text = text
+
+    def run(self):
+        self.result.emit(improve_text(self.text))
+
+
+class WriteMate:
 
     def __init__(self):
-        super().__init__()
+        self.popup = SuggestionPopup()
 
-        self.setWindowTitle("WriteMate AI")
-        self.setFixedSize(400, 390)
+        self.worker = None
+        self.latest = ""
+        self.processing = ""
+        self.correction = ""
+        self.supported = False
+        self.pending = False
+        self.hotkey_pressed = False
 
-        self.setWindowFlags(
-            Qt.WindowType.WindowStaysOnTopHint
+        self.monitor = TextMonitor()
+        self.monitor.status.connect(self.on_status)
+        self.monitor.detected.connect(self.on_text)
+        self.monitor.start()
+
+        self.timer = QTimer()
+        self.timer.timeout.connect(self.check_hotkey)
+        self.timer.start(50)
+
+    def on_status(self, status):
+        self.supported = status.startswith(
+            "Notepad detected"
         )
 
-        layout = QVBoxLayout()
+        if not self.supported:
+            self.latest = ""
+            self.correction = ""
+            self.pending = False
+            self.popup.hide()
 
-        title = QLabel("WriteMate AI ✨")
-        title.setStyleSheet(
-            "font-size: 24px; font-weight: bold;"
-        )
+    def on_text(self, text):
+        self.latest = text
+        self.correction = ""
+        self.pending = True
+        self.popup.hide()
 
-        subtitle = QLabel("Your personal AI writing assistant")
+        if self.worker is None:
+            self.generate()
 
-        self.text_input = QTextEdit()
-        self.text_input.setPlaceholderText(
-            "Enter your sentence here..."
-        )
-
-        self.suggest_button = QPushButton("Improve Writing")
-
-        self.result = QLabel("Your AI suggestion will appear here.")
-        self.result.setWordWrap(True)
-
-        self.copy_button = QPushButton("Copy Suggestion")
-        self.copy_button.setEnabled(False)
-
-        layout.addWidget(title)
-        layout.addWidget(subtitle)
-        layout.addWidget(self.text_input)
-        layout.addWidget(self.suggest_button)
-        layout.addWidget(self.result)
-        layout.addWidget(self.copy_button)
-
-        self.setLayout(layout)
-
-        self.suggest_button.clicked.connect(
-            self.generate_suggestion
-        )
-
-        self.copy_button.clicked.connect(
-            self.copy_suggestion
-        )
-
-        self.current_suggestion = ""
-
-    def generate_suggestion(self):
-
-        original_text = self.text_input.toPlainText().strip()
-
-        if not original_text:
-            self.result.setText("Please enter some text first.")
+    def generate(self):
+        if not self.supported or not self.latest:
             return
 
-        self.suggest_button.setEnabled(False)
-        self.copy_button.setEnabled(False)
+        self.pending = False
+        self.processing = self.latest
 
-        self.suggest_button.setText("Thinking...")
-        self.result.setText("AI is improving your writing...")
+        self.worker = AIWorker(self.processing)
+        self.worker.result.connect(self.on_result)
+        self.worker.finished.connect(self.on_finished)
+        self.worker.start()
 
-        QApplication.processEvents()
+    def on_result(self, result):
+        if not self.supported:
+            return
 
-        suggestion = improve_text(original_text)
+        if self.processing != self.latest:
+            return
 
-        self.current_suggestion = suggestion
+        if result.startswith("Error:"):
+            print(result)
+            return
 
-        self.result.setText(
-            "AI Suggestion:\n\n" + suggestion
+        if result.strip() == self.processing.strip():
+            return
+
+        self.correction = result.strip()
+        self.popup.show_suggestion(self.correction)
+
+    def on_finished(self):
+        self.worker.deleteLater()
+        self.worker = None
+
+        if self.pending:
+            self.generate()
+
+    def check_hotkey(self):
+        user32 = ctypes.windll.user32
+
+        ctrl = bool(user32.GetAsyncKeyState(0x11) & 0x8000)
+        space = bool(user32.GetAsyncKeyState(0x20) & 0x8000)
+
+        pressed = ctrl and space
+
+        if pressed:
+            self.hotkey_pressed = True
+
+        elif self.hotkey_pressed:
+            if ctrl or space:
+                return
+
+            self.hotkey_pressed = False
+            self.accept_suggestion()
+
+    def accept_suggestion(self):
+        if not self.supported or not self.correction:
+            return
+
+        success = replace_text(
+            self.processing,
+            self.correction
         )
 
-        if not suggestion.startswith("Error:"):
-            self.copy_button.setEnabled(True)
+        if success:
+            self.popup.hide()
+            self.correction = ""
 
-        self.suggest_button.setEnabled(True)
-        self.suggest_button.setText("Improve Writing")
+    def shutdown(self):
+        self.timer.stop()
+        self.monitor.requestInterruption()
+        self.monitor.wait()
 
-    def copy_suggestion(self):
-
-        if self.current_suggestion:
-            QApplication.clipboard().setText(
-                self.current_suggestion
-            )
-
-            self.copy_button.setText("Copied!")
-
-            self.result.setText(
-                "Suggestion copied successfully!"
-            )
+        if self.worker:
+            self.worker.wait()
 
 
-app = QApplication(sys.argv)
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
 
-window = WriteMate()
-window.show()
+    writemate = WriteMate()
+    app.aboutToQuit.connect(writemate.shutdown)
 
-sys.exit(app.exec())
+    sys.exit(app.exec())
